@@ -1,0 +1,69 @@
+// Setup 2 for testing PCB motor with DRV8313
+
+#include <SimpleFOC.h>
+
+// PCB Motor: 4 pole pairs
+BLDCMotor motor = BLDCMotor(4);
+
+BLDCDriver3PWM driver = BLDCDriver3PWM(25, 26, 27, 14);
+
+// CHANGE THESE FOR EACH TEST
+const float MAX_SPEED = 380.0;
+const float ACCELERATION_STEP = 1.0;
+const unsigned long ACCELERATION_INTERVAL = 31.25;
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  driver.voltage_power_supply = 11.0;
+  driver.voltage_limit = 5.0;
+
+  if (!driver.init()) {
+    Serial.println("Driver initialization failed!");
+    while (true) delay(100);
+  }
+
+  motor.linkDriver(&driver);
+
+  motor.controller = MotionControlType::velocity_openloop;
+
+  motor.voltage_limit = 5.0;
+
+  // Must be >= MAX_SPEED
+  motor.velocity_limit = MAX_SPEED;
+
+  if (!motor.init()) {
+    Serial.println("Motor initialization failed!");
+    while (true) delay(100);
+  }
+
+  Serial.println("Motor ready!");
+}
+
+void loop() {
+  static float targetSpeed = 1.0;
+  static unsigned long lastUpdate = 0;
+
+  motor.loopFOC();
+
+  if (millis() - lastUpdate >= ACCELERATION_INTERVAL) {
+    lastUpdate = millis();
+
+    if (targetSpeed < MAX_SPEED) {
+      targetSpeed += ACCELERATION_STEP;
+
+      if (targetSpeed > MAX_SPEED) {
+        targetSpeed = MAX_SPEED;
+      }
+    }
+
+    motor.target = targetSpeed;
+
+    Serial.print("Target speed: ");
+    Serial.print(targetSpeed);
+    Serial.println(" rad/s");
+  }
+
+  motor.move();
+}

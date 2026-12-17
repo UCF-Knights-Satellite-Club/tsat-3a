@@ -1,0 +1,75 @@
+// Setup 1, test of PCB motor using DRV8313
+
+#include <SimpleFOC.h>
+
+// PCB motor: 4 pole pairs
+BLDCMotor motor = BLDCMotor(4);
+
+// ESP32 connections to SimpleFOC Mini V1.0
+BLDCDriver3PWM driver = BLDCDriver3PWM(25, 26, 27, 14);
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  // Your measured supply voltage
+  driver.voltage_power_supply = 11.0;
+  driver.voltage_limit = 5.0;
+
+  Serial.println("Initializing driver...");
+
+  if (!driver.init()) {
+    Serial.println("Driver initialization failed!");
+    while (true) delay(100);
+  }
+
+  motor.linkDriver(&driver);
+
+  motor.controller = MotionControlType::velocity_openloop;
+
+  // Start conservatively
+  motor.voltage_limit = 2.0;
+  motor.velocity_limit = 10.0;   // HERE TO CHANGE THE LIMIT
+
+  Serial.println("Initializing motor...");
+
+  if (!motor.init()) {
+    Serial.println("Motor initialization failed!");
+    while (true) delay(100);
+  }
+
+  motor.target = 500.0;  //HERE TO CHANGE THE SPEED OF THE MOTOR
+
+  Serial.println("Motor ready!");
+  Serial.println("Target speed: 10 rad/s");
+}
+
+
+void loop() {
+  static float targetSpeed = 1.0;
+  static unsigned long lastUpdate = 0;
+
+  motor.loopFOC();
+
+  // TIME TO INCREASE (250ms)
+  if (millis() - lastUpdate >= 250) {
+    lastUpdate = millis();
+
+    if (targetSpeed < 500.0) {
+      targetSpeed += 1.0;
+
+      if (targetSpeed > 500.0) {
+        targetSpeed = 500.0;
+      }
+    }
+
+    motor.target = targetSpeed;
+
+    Serial.print("Target speed: ");
+    Serial.print(targetSpeed);
+    Serial.println(" rad/s");
+  }
+
+  motor.move();
+}
+
