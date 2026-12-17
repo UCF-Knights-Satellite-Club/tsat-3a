@@ -1,0 +1,76 @@
+//first test using two mosfets and a TIP131
+//results is that we got it to spin very slowly and phase 3 and a duty of 140 
+
+// Open-loop 3-phase test driver
+// Nano D9 -> MOSFET A, D10 -> MOSFET B, D11 -> TIP131 (C)
+// Pot: outer pins to 5V and GND, middle pin to A0 (sets step speed)
+
+const int PINS[3] = {9, 10, 11};
+int duty[3] = {150, 150, 200};   // C higher because the Darlington drops 1-2 V
+
+// All 6 possible phase orders. Cycle through them with 'o' if it twitches.
+const int PERMS[6][3] = {{0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0}};
+int permIdx = 0;
+
+// Bit 0 = first phase in the order, bit 1 = second, bit 2 = third
+const byte SINGLE[3] = {0b001, 0b010, 0b100};                         // one phase at a time
+const byte HALF[6]   = {0b001, 0b011, 0b010, 0b110, 0b100, 0b101};    // two phases overlap, more torque
+
+bool halfStep = false;
+bool reverseDir = false;
+int stepIdx = 0;
+
+void allOff() {
+  for (int i = 0; i < 3; i++) analogWrite(PINS[i], 0);
+}
+
+void applyMask(byte mask) {
+  for (int i = 0; i < 3; i++) {
+    int ph = PERMS[permIdx][i];
+    analogWrite(PINS[ph], (mask & (1 << i)) ? duty[ph] : 0);
+  }
+}
+
+void handleSerial() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == 'r') { reverseDir = !reverseDir; Serial.println(reverseDir ? "reverse" : "forward"); }
+    else if (c == 'm') { halfStep = !halfStep; stepIdx = 0; Serial.println(halfStep ? "6-step mode" : "3-step mode"); }
+    else if (c == 'o') { permIdx = (permIdx + 1) % 6; stepIdx = 0;
+      Serial.print("order: ");
+      for (int i = 0; i < 3; i++) Serial.print((char)('A' + PERMS[permIdx][i]));
+      Serial.println(); }
+    else if (c == 'u' || c == 'd') {
+      for (int i = 0; i < 3; i++) duty[i] = constrain(duty[i] + (c == 'u' ? 10 : -10), 0, 255);
+      Serial.print("duty A,B,C: ");
+      Serial.print(duty[0]); Serial.print(", ");
+      Serial.print(duty[1]); Serial.print(", ");
+      Serial.println(duty[2]); }
+    else if (c >= '1' && c <= '3') {          // hold one phase for 1 s to test it alone
+      allOff();
+      analogWrite(PINS[c - '1'], duty[c - '1']);
+      delay(1000);
+      allOff();
+      Serial.print("tested phase "); Serial.println((char)('A' + (c - '1')));
+    }
+  }
+}
+
+void setup() {
+  for (int i = 0; i < 3; i++) pinMode(PINS[i], OUTPUT);
+  allOff();
+  Serial.begin(9600);
+  Serial.println("Commands: r=reverse  m=3/6 step  o=next phase order  u/d=duty up/down  1/2/3=test phase A/B/C");
+}
+
+void loop() {
+  handleSerial();
+
+  int stepMs = map(analogRead(A0), 0, 1023, 300, 3);   // pot: slow -> fast
+
+  int n = halfStep ? 6 : 3;
+  applyMask(halfStep ? HALF[stepIdx] : SINGLE[stepIdx]);
+  stepIdx = reverseDir ? (stepIdx + n - 1) % n : (stepIdx + 1) % n;
+
+  delay(stepMs);
+}
