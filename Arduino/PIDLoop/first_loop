@@ -1,3 +1,7 @@
+//first PID control code using BLDC motor (re 260ra 18130) and driver L9110
+
+
+
 #include <Wire.h>
 #include <Adafruit_BNO08x.h>
 
