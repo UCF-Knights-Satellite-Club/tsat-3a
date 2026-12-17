@@ -1,0 +1,146 @@
+//first PID control code using BLDC motor (re 260ra 18130) and driver L9110
+
+
+
+#include <Wire.h>
+#include <Adafruit_BNO08x.h>
+
+#define IA_PIN 26
+#define IB_PIN 25
+#define PWM_FREQ 20000
+#define PWM_RES 8              // 0-255
+
+Adafruit_BNO08x bno(-1);
+sh2_SensorValue_t ev;
+
+// --- Tunables (change live over Serial if connected) ---
+float Kp = 0.05f;              // duty fraction per degree of error
+float Kd = 0.004f;             // duty fraction per deg/s
+float MIN_DUTY = 0.55f;        // lowest duty that makes the motor move
+float MAX_DUTY = 0.95f;        // cap on motor duty
+float DEADBAND_DEG = 1.0f;
+float SIGN = 1.0f;             // flip to -1 if the body runs away
+
+const unsigned long ARM_DELAY_MS = 5000;   // auto-arm this long after boot
+const unsigned long STALE_MS = 300;        // cut motor if no IMU data this long
+const unsigned long RESTART_MS = 2000;     // reboot if the IMU stays silent this long
+
+float yawDeg = 0, gyroZ = 0, targetDeg = 0;
+bool enabled = false;
+unsigned long bootMs = 0, lastCtl = 0, lastEventMs = 0, lastReEnable = 0;
+
+float wrap180(float a) { while (a > 180) a -= 360; while (a < -180) a += 360; return a; }
+
+void setMotor(float u) {       // u in [-1, 1]
+  float duty = fabs(u);
+  if (duty < 0.001f) { ledcWrite(IA_PIN, 0); ledcWrite(IB_PIN, 0); return; }
+  duty = MIN_DUTY + duty * (MAX_DUTY - MIN_DUTY);
+  int pwm = (int)(duty * 255);
+  if (u > 0) { ledcWrite(IA_PIN, pwm); ledcWrite(IB_PIN, 0); }
+  else       { ledcWrite(IA_PIN, 0);   ledcWrite(IB_PIN, pwm); }
+}
+
+void enableReports() {                      // safe to call repeatedly
+  bno.enableReport(SH2_GAME_ROTATION_VECTOR, 5000);
+  bno.enableReport(SH2_GYROSCOPE_CALIBRATED, 5000);
+}
+
+void motorSelfTest() {                      // keep the wheel/shaft free to spin
+  setMotor(0.6f);  delay(250);
+  setMotor(0);     delay(150);
+  setMotor(-0.6f); delay(250);
+  setMotor(0);
+}
+
+void setup() {
+  Serial.begin(115200);
+  ledcAttach(IA_PIN, PWM_FREQ, PWM_RES);
+  ledcAttach(IB_PIN, PWM_FREQ, PWM_RES);
+  setMotor(0);
+
+  Wire.begin(21, 22);
+  Wire.setClock(100000);
+
+  motorSelfTest();                          // twitch = motor path works
+
+  // begin_I2C is called exactly once, here
+  int tries = 0;
+  while (!bno.begin_I2C(0x4A, &Wire)) {
+    Serial.println("BNO085 not found, retrying...");
+    delay(500);
+    if (++tries > 10) ESP.restart();
+  }
+  enableReports();
+  lastEventMs = millis();
+  Serial.println("IMU OK. Auto-arming in 5 s.");
+  Serial.println("Cmds: a=arm s=stop z=zero pX=Kp dX=Kd tX=target f=flip mX=MIN_DUTY xX=MAX_DUTY");
+  bootMs = millis();
+}
+
+void handleSerial() {
+  if (!Serial.available()) return;
+  char c = Serial.read();
+  if (c == '\n' || c == '\r' || c == ' ') return;   // ignore line endings
+  float v = Serial.parseFloat();
+  switch (c) {
+    case 'a': targetDeg = yawDeg; enabled = true; break;
+    case 's': enabled = false; setMotor(0); break;
+    case 'z': targetDeg = yawDeg; break;
+    case 'p': Kp = v; break;
+    case 'd': Kd = v; break;
+    case 't': targetDeg = v; break;
+    case 'f': SIGN = -SIGN; break;
+    case 'm': MIN_DUTY = v; break;      // e.g. m0.6
+    case 'x': MAX_DUTY = v; break;      // e.g. x0.95
+  }
+}
+
+void loop() {
+  if (bno.wasReset()) enableReports();      // only re-enable, never begin again
+
+  while (bno.getSensorEvent(&ev)) {
+    lastEventMs = millis();
+    if (ev.sensorId == SH2_GAME_ROTATION_VECTOR) {
+      float w = ev.un.gameRotationVector.real, x = ev.un.gameRotationVector.i,
+            y = ev.un.gameRotationVector.j,    z = ev.un.gameRotationVector.k;
+      yawDeg = atan2f(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)) * 180.0f / PI;
+    } else if (ev.sensorId == SH2_GYROSCOPE_CALIBRATED) {
+      gyroZ = ev.un.gyroscope.z * 180.0f / PI;   // deg/s
+    }
+  }
+
+  handleSerial();
+
+  // Auto-arm after the delay, zeroing the target at the current heading
+  if (!enabled && millis() - bootMs > ARM_DELAY_MS) {
+    targetDeg = yawDeg;
+    enabled = true;
+  }
+
+  unsigned long silent = millis() - lastEventMs;
+  bool stale = silent > STALE_MS;
+  if (stale && millis() - lastReEnable > 500) {   // gentle recovery attempt
+    enableReports();
+    lastReEnable = millis();
+  }
+  if (silent > RESTART_MS) {                      // same as pressing EN
+    setMotor(0);
+    Serial.println("IMU frozen, restarting ESP32");
+    delay(50);
+    ESP.restart();
+  }
+
+  if (millis() - lastCtl >= 10) {                 // 100 Hz control loop
+    lastCtl = millis();
+    float err = wrap180(targetDeg - yawDeg);
+    float u = 0;
+    if (enabled && !stale && fabs(err) > DEADBAND_DEG) {
+      u = SIGN * (Kp * err - Kd * gyroZ);
+      u = constrain(u, -1.0f, 1.0f);
+    }
+    setMotor(u);
+    // yaw, target, gyroZ, u, imu status, armed status
+    Serial.printf("%.1f,%.1f,%.1f,%.2f,%s,%s\n", yawDeg, targetDeg, gyroZ, u,
+                  stale ? "STALE" : "ok", enabled ? "ARMED" : "disarmed");
+  }
+}
